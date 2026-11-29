@@ -1,8 +1,14 @@
-name: Android armv7 test build
+name: Android armv7 build
 
-# Manual run only: Actions tab > "Android armv7 test build" > Run workflow.
+# Manual run only: Actions tab > "Android armv7 build" > Run workflow.
+# Leave "meter" off for the final release; turn it on for a test build that prints frame-time reports.
 on:
   workflow_dispatch:
+    inputs:
+      meter:
+        description: 'Frame-time meter (test build, published as pre-release)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -60,6 +66,8 @@ jobs:
           tar -xzf .work/deps/SDL3-3.4.18.tar.gz -C .work/deps
 
       - name: Apply the test changes
+        env:
+          HOTD2_METER: ${{ inputs.meter && '1' || '0' }}
         run: |
           cat > "$RUNNER_TEMP/apply_changes.py" <<'PY'
           #!/usr/bin/env python3
@@ -354,6 +362,11 @@ jobs:
 
           }  // namespace hotd2perf
           '''
+          import os
+          METER_ON = os.environ.get("HOTD2_METER") == "1"
+          HEADER = HEADER.replace("namespace hotd2perf {\n", "namespace hotd2perf {\n\nconstexpr bool kMeterEnabled = %s;  // the final build keeps the code but prints nothing\n" % ("true" if METER_ON else "false"), 1)
+          HEADER = HEADER.replace("        if (totalMs <= 0 || totalMs > 5000) return;", "        if (!kMeterEnabled) return;\n        if (totalMs <= 0 || totalMs > 5000) return;", 1)
+          assert "kMeterEnabled = " in HEADER and "if (!kMeterEnabled) return;" in HEADER
           header_path = root / "src/port/render/perf_counters.h"
           header_path.write_text(HEADER, encoding="utf-8")
           print("wrote src/port/render/perf_counters.h")
@@ -881,12 +894,12 @@ jobs:
             sleep $((attempt * 90))
           done
           [ "$ok" = 1 ] || exit 1
-          cp android/game/build/outputs/apk/debug/game-debug.apk hotd2re-armv7-test.apk
+          cp android/game/build/outputs/apk/debug/game-debug.apk hotd2re-armv7.apk
 
       - name: Check that the APK carries the fixed signature
         run: |
           EXPECTED_HEX=$(echo "$EXPECTED_FINGERPRINT" | tr -d ':' | tr 'A-F' 'a-f')
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs hotd2re-armv7-test.apk | tee "$RUNNER_TEMP/certs.txt"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --print-certs hotd2re-armv7.apk | tee "$RUNNER_TEMP/certs.txt"
           if ! grep -qi "certificate SHA-256 digest: $EXPECTED_HEX" "$RUNNER_TEMP/certs.txt"; then
             echo "::error::El APK no quedo firmado con la clave fija. No se publica."
             exit 1
@@ -897,14 +910,37 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: hotd2re-armv7-test-apk
-          path: hotd2re-armv7-test.apk
+          path: hotd2re-armv7.apk
 
-      - name: Publish the APK as a pre-release (direct download from the phone)
+      - name: Write the release notes
+        run: |
+          cat > "$RUNNER_TEMP/notes.md" <<'NOTES'
+          ## Unofficial 32-bit (armeabi-v7a) build / Version no oficial de 32 bits
+
+          Tested on a Redmi 9A (Helio G25, PowerVR GE8320, Android 10, 32-bit userland).
+
+          - Starts on GPUs without samplerAnisotropy (it retries without the optional Vulkan features).
+          - Texture uploads are batched and mipmaps are built on background threads: fewer frame hitches.
+          - Signed with a fixed key: it installs over previous test builds without uninstalling.
+          - Package: com.codepdbh.hotd2evolved.armv7test (installs next to the original app).
+
+          Game data must be imported from the launcher, as in the original app.
+          NOTES
+
+      - name: Publish the APK as a release (direct download from the phone)
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
+          METER: ${{ inputs.meter }}
         run: |
-          gh release create "armv7-test-${{ github.run_number }}" hotd2re-armv7-test.apk \
-            --prerelease --target "${{ github.sha }}" \
-            --title "armv7 test build ${{ github.run_number }}" \
-            --notes "Experimental 32-bit test build with the frame-time meter, background mipmaps and a persistent staging buffer (v5). Signed with the fixed test key, so it installs over the previous one."
+          if [ "$METER" = "true" ]; then
+            gh release create "armv7-test-${{ github.run_number }}" hotd2re-armv7.apk \
+              --prerelease --target "${{ github.sha }}" \
+              --title "armv7 test build ${{ github.run_number }} (with meter)" \
+              --notes "Experimental 32-bit build with the frame-time meter. Same fixed key: installs over the previous one."
+          else
+            gh release create "armv7-v${{ github.run_number }}" hotd2re-armv7.apk \
+              --latest --target "${{ github.sha }}" \
+              --title "HOTD2RE armv7 (32-bit) build ${{ github.run_number }}" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          fi
