@@ -310,7 +310,7 @@ jobs:
               void Flush() {
                   const double frames = hist_.Count();
                   const double seconds = windowMs_ / 1000.0;
-                  std::fprintf(stderr, "gpu: perf v4 %s t=%.0fs fps=%.1f sim=%.1f p50=%.1f p95=%.1f p99=%.1f max=%.1f ms slow33=%u slow50=%u slow100=%u\n",
+                  std::fprintf(stderr, "gpu: perf v5 %s t=%.0fs fps=%.1f sim=%.1f p50=%.1f p95=%.1f p99=%.1f max=%.1f ms slow33=%u slow50=%u slow100=%u\n",
                                RendererName(), seconds, frames / seconds, simSteps_ / seconds, hist_.Percentile(0.50), hist_.Percentile(0.95),
                                hist_.Percentile(0.99), hist_.Max(), slow33_, slow50_, slow100_);
                   const uint32_t pipes = pipelineCreates.exchange(0, std::memory_order_relaxed);
@@ -323,12 +323,13 @@ jobs:
                   const double flushMs = flushMicros.exchange(0, std::memory_order_relaxed) / 1000.0;
                   const long rss = ReadKilobytes("/proc/self/status", "VmRSS:");
                   const long avail = ReadKilobytes("/proc/meminfo", "MemAvailable:");
+                  const long swapFree = ReadKilobytes("/proc/meminfo", "SwapFree:");
                   std::fprintf(stderr,
                                "gpu: perf2 avg game=%.1f acquire=%.1f draw=%.1f submit=%.1f ms, worst frame game=%.1f acquire=%.1f draw=%.1f "
-                               "submit=%.1f ms steps=%d, multistep=%u maxsteps=%d, pipes=%u/%.1f ms tex=%u/%.1f ms (bg mips %u/%.1f ms), uploads=%u/%.1f ms, rss=%ld avail=%ld MB\n",
+                               "submit=%.1f ms steps=%d, multistep=%u maxsteps=%d, pipes=%u/%.1f ms tex=%u/%.1f ms (bg mips %u/%.1f ms), uploads=%u/%.1f ms, rss=%ld avail=%ld swapfree=%ld MB\n",
                                game_ / frames, acquire_ / frames, draw_ / frames, submit_ / frames, worstGame_, worstAcquire_, worstDraw_,
                                worstSubmit_, worstSteps_, multiStep_, maxSteps_, pipes, pipeMs, textures, textureMs, mipJobs, mipMs, flushes, flushMs, rss < 0 ? -1 : rss / 1024,
-                               avail < 0 ? -1 : avail / 1024);
+                               avail < 0 ? -1 : avail / 1024, swapFree < 0 ? -1 : swapFree / 1024);
                   hist_.Clear();
                   windowMs_ = game_ = acquire_ = draw_ = submit_ = 0;
                   worstTotal_ = worstGame_ = worstAcquire_ = worstDraw_ = worstSubmit_ = 0;
@@ -795,6 +796,71 @@ jobs:
           fend = gtext.index("void SdlGpuDevice::SetStaticVertices(")
           (root / gpu).write_text(gtext[:fstart] + NEW_CREATE4 + gtext[fend:], encoding="utf-8")
           print("patched v4 texture path")
+
+
+          # 9. Version 5: one persistent staging buffer (cycled by SDL) instead of a new 8 MB allocation per flush,
+          #    1 MB per frame of mip re-uploads, and the free swap shown in the meter.
+          gtext = (root / gpu).read_text(encoding="utf-8")
+          a = gtext.index("void SdlGpuDevice::FlushPendingUploads() {")
+          b = gtext.index("SDL_GPUTexture* SdlGpuDevice::StageTexture(")
+          NEW_FLUSH = r'''void SdlGpuDevice::FlushPendingUploads() {
+              if (!uploadCmd_) return;
+              hotd2perf::Scope timing(hotd2perf::flushCount, hotd2perf::flushMicros);
+              SDL_EndGPUCopyPass(uploadPass_);
+              if (uploadMap_) SDL_UnmapGPUTransferBuffer(dev_, uploadBuf_);
+              SDL_SubmitGPUCommandBuffer(uploadCmd_);  // uploadBuf_ stays alive and is reused (cycled) by the next batch
+              uploadCmd_ = nullptr;
+              uploadPass_ = nullptr;
+              uploadMap_ = nullptr;
+              uploadUsed_ = 0;
+          }
+
+          '''
+          gtext = gtext[:a] + NEW_FLUSH + gtext[b:]
+          c = gtext.index("    // Everything staged before the next frame shares one staging buffer")
+          d = gtext.index("    const uint32_t base = uploadUsed_;")
+          NEW_STAGE = r'''    // Everything staged before the next frame shares one persistent staging buffer, one copy pass and one submit.
+              uploadUsed_ = (uploadUsed_ + 511u) & ~511u;
+              if (uploadCmd_ && uploadUsed_ + bytes > uploadCap_) FlushPendingUploads();
+              if (uploadBuf_ && bytes > uploadCap_) {
+                  SDL_ReleaseGPUTransferBuffer(dev_, uploadBuf_);
+                  uploadBuf_ = nullptr;
+                  uploadCap_ = 0;
+              }
+              if (!uploadBuf_) {
+                  SDL_GPUTransferBufferCreateInfo bi = {};
+                  bi.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD;
+                  bi.size = std::max<uint32_t>(bytes, 8u * 1024u * 1024u);
+                  uploadBuf_ = SDL_CreateGPUTransferBuffer(dev_, &bi);
+                  if (!uploadBuf_) {
+                      SDL_ReleaseGPUTexture(dev_, t);
+                      return nullptr;
+                  }
+                  uploadCap_ = bi.size;
+              }
+              if (!uploadCmd_) {
+                  uploadMap_ = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(dev_, uploadBuf_, true));
+                  if (uploadMap_) uploadCmd_ = SDL_AcquireGPUCommandBuffer(dev_);
+                  if (uploadCmd_) uploadPass_ = SDL_BeginGPUCopyPass(uploadCmd_);
+                  if (!uploadPass_) {
+                      if (uploadCmd_) SDL_CancelGPUCommandBuffer(uploadCmd_);
+                      if (uploadMap_) SDL_UnmapGPUTransferBuffer(dev_, uploadBuf_);
+                      uploadCmd_ = nullptr;
+                      uploadMap_ = nullptr;
+                      uploadUsed_ = 0;
+                      SDL_ReleaseGPUTexture(dev_, t);
+                      return nullptr;
+                  }
+                  uploadUsed_ = 0;
+              }
+          '''
+          gtext = gtext[:c] + NEW_STAGE + gtext[d:]
+          (root / gpu).write_text(gtext, encoding="utf-8")
+          print("patched v5 staging")
+          edit(gpu, "    mipWorker_.reset();\n    FlushPendingUploads();\n",
+               "    mipWorker_.reset();\n    FlushPendingUploads();\n    if (uploadBuf_) SDL_ReleaseGPUTransferBuffer(dev_, uploadBuf_);\n    uploadBuf_ = nullptr;\n")
+          edit(gpu, "uint32_t budget = 4u * 1024u * 1024u;  // re-upload budget per frame",
+               "uint32_t budget = 1024u * 1024u;  // re-upload budget per frame")
           PY
           python3 -I "$RUNNER_TEMP/apply_changes.py" "$GITHUB_WORKSPACE"
 
@@ -841,4 +907,4 @@ jobs:
           gh release create "armv7-test-${{ github.run_number }}" hotd2re-armv7-test.apk \
             --prerelease --target "${{ github.sha }}" \
             --title "armv7 test build ${{ github.run_number }}" \
-            --notes "Experimental 32-bit test build with the frame-time meter and background mipmaps (v4). Signed with the fixed test key, so it installs over the previous one."
+            --notes "Experimental 32-bit test build with the frame-time meter, background mipmaps and a persistent staging buffer (v5). Signed with the fixed test key, so it installs over the previous one."
